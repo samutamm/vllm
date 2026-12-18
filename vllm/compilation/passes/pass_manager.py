@@ -164,6 +164,15 @@ class PostGradPassManager(CustomGraphPass):  # type: ignore[misc]
 
         # Set the current vllm config to allow tracing CustomOp instances
         with set_current_vllm_config(config, check_compile=False):
+            # Arete qkv_gemm_rope_cache_epilogue, default off: first, so every
+            # later pass sees the stock chain where the fused op does not serve.
+            if envs.VLLM_LITE_QKV_EPILOGUE_ROPE_CACHE:
+                from .fusion.arete_qkv_gemm_rope_cache_epilogue import (
+                    fallback_pass,
+                )
+
+                self.passes += [fallback_pass(config)]
+
             if self.pass_config.eliminate_noops:
                 self.passes += [NoOpEliminationPass(config)]
 

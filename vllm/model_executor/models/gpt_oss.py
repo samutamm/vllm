@@ -8,6 +8,7 @@ import torch.distributed as dist
 from torch import nn
 from transformers import GptOssConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import (
@@ -97,6 +98,9 @@ class OAIAttention(nn.Module):
     # Override to switch RoPE convention. gpt-oss uses NeoX (chunk halves);
     # privacy-filter and similar derivatives use GPT-J (interleaved pairs).
     rope_is_neox_style: bool = True
+    # Arete qkv_gemm_rope_cache_epilogue: the forward the gate builds, else
+    # None (the stock forward).
+    _arete_qkv_epilogue = None
 
     def __init__(
         self,
@@ -166,6 +170,14 @@ class OAIAttention(nn.Module):
             prefix=prefix,
         )
 
+        # Arete qkv_gemm_rope_cache_epilogue, default off.
+        if envs.VLLM_LITE_QKV_EPILOGUE_ROPE_CACHE:
+            from vllm.compilation.passes.fusion import (
+                arete_qkv_gemm_rope_cache_epilogue as _arete_qkv,
+            )
+
+            self._arete_qkv_epilogue = _arete_qkv.build(self)
+
     def _build_attention(
         self,
         config: GptOssConfig,
@@ -193,6 +205,8 @@ class OAIAttention(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
+        if self._arete_qkv_epilogue is not None and hidden_states.dim() == 2:
+            return self._arete_qkv_epilogue(self, hidden_states, positions)
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)

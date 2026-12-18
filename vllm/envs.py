@@ -186,6 +186,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_COMPILE_CACHE: bool = False
     VLLM_REPLICATE_EMBED: bool = False
     VLLM_USE_LAYERNAME: bool = True
+    VLLM_LITE_QKV_EPILOGUE_ROPE_CACHE: bool = False
     VLLM_USE_RUST_FRONTEND: bool | None = None
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
@@ -1644,6 +1645,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.
     "VLLM_USE_LAYERNAME": lambda: bool(int(os.getenv("VLLM_USE_LAYERNAME", "1"))),
+    # Arete qkv_gemm_rope_cache_epilogue, default off: gpt-oss attention runs
+    # its QKV projection, RoPE, Q quant and KV-cache write as one op where the
+    # stock chain's GEMM is AITER's gemm_a16w16
+    # (compilation/passes/fusion/arete_qkv_gemm_rope_cache_epilogue.py).
+    "VLLM_LITE_QKV_EPILOGUE_ROPE_CACHE": lambda: (
+        os.getenv("VLLM_LITE_QKV_EPILOGUE_ROPE_CACHE", "0").lower() in ("true", "1")
+    ),
     # Which frontend `vllm serve` runs: "1" the Rust frontend binary, "0" the
     # Python API server process(es), and "auto" (the default) the Rust frontend
     # when it can serve the configuration and the Python frontend otherwise,

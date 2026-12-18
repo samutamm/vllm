@@ -3278,6 +3278,17 @@ class VllmConfig:
                         compile_range_end,
                     )
 
+        # Arete qkv_gemm_rope_cache_epilogue, default off: the token counts
+        # whose QKV GEMM is AITER's gemm_a16w16 get their own compile range.
+        if envs.VLLM_LITE_QKV_EPILOGUE_ROPE_CACHE:
+            from vllm.compilation.passes.fusion import (
+                arete_qkv_gemm_rope_cache_epilogue as _arete_qkv,
+            )
+
+            endpoint = _arete_qkv.compile_range_endpoint(self, compile_range_end)
+            if endpoint is not None:
+                computed_compile_ranges_endpoints.append(endpoint)
+
         if compilation_config.compile_ranges_endpoints is not None:
             for x in compilation_config.compile_ranges_endpoints:
                 assert isinstance(x, int)
