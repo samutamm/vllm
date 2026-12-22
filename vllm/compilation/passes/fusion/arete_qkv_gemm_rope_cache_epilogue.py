@@ -16,7 +16,7 @@ A gpt-oss attention layer runs this chain before its attention op:
     unified_kv_cache_update(k, v, layer)       # reshape_and_cache_flash, FP8
 
 With the gate on, OAIAttention.forward calls one custom op for it,
-vllm::arete_qkv_gemm_rope_cache_epilogue: AITER's gemm_a16w16_rope_cache,
+vllm::arete_qkv_gemm_rope_cache_epilogue: AITER's fused_gemm_a16w16_rope_cache,
 which returns the FP8 Q and writes K and V into the cache, bit for bit what
 the chain returns and writes wherever the chain's GEMM is gemm_a16w16. The
 attention op then gets that Q, and the op's dependency token in place of
@@ -52,7 +52,7 @@ logger = init_logger(__name__)
 
 OP_NAME = "arete_qkv_gemm_rope_cache_epilogue"
 ARCHITECTURE = "GptOssForCausalLM"
-KERNEL_MODULE = "aiter.ops.triton.gemm.basic.gemm_a16w16_rope_cache"
+KERNEL_MODULE = "aiter.ops.triton.gemm.fused.fused_gemm_a16w16_rope_cache"
 
 # Per process. fused_calls counts the op's eager calls that launched the fused
 # kernel (a CUDA-graph replay is not a call); vLLM has no counter for it.
@@ -81,8 +81,15 @@ def _fused():
     if _FUSED is None:
         import importlib
 
-        _FUSED = importlib.import_module(KERNEL_MODULE).gemm_a16w16_rope_cache
+        _FUSED = importlib.import_module(KERNEL_MODULE).fused_gemm_a16w16_rope_cache
     return _FUSED
+
+
+def tile_config(m: int, n: int, k: int) -> dict:
+    """The tile config the fused kernel launches with: gemm_a16w16's."""
+    from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16 import _get_config
+
+    return _get_config(m, n, k)[0]
 
 
 # ---------------------------------------------------------------- eligibility
@@ -118,29 +125,25 @@ def stock_selects_triton_gemm(n: int, m: int, k: int, dtype: torch.dtype) -> boo
 def fused_kernel_supports(
     n: int, num_heads: int, num_kv_heads: int, head_size: int, hidden_size: int
 ) -> bool:
-    """Whether gemm_a16w16_rope_cache takes n tokens of this layer: its tile
-    config is gemm_a16w16's tuned one (get_config refuses split-K) and the
-    checks the wrapper raises on (gemm_a16w16_rope_cache.py, after get_config)."""
+    """Whether fused_gemm_a16w16_rope_cache takes n tokens of this layer: the
+    wrapper's tile check (_check_tile) holds for gemm_a16w16's tuned config."""
     import importlib
 
-    get_config = importlib.import_module(KERNEL_MODULE).get_config
-    N = (num_heads + 2 * num_kv_heads) * head_size
-    rot = head_size // 2
     if head_size % 2:
         return False
+    N = (num_heads + 2 * num_kv_heads) * head_size
+    cfg = tile_config(n, N, hidden_size)
     try:
-        cfg = get_config(n, N, hidden_size)
+        importlib.import_module(KERNEL_MODULE)._check_tile(
+            cfg["BLOCK_SIZE_N"],
+            cfg.get("NUM_KSPLIT", 1),
+            N,
+            num_kv_heads,
+            head_size,
+        )
     except ValueError:
         return False
-    block_n = cfg["BLOCK_SIZE_N"]
-    half = block_n // 2
-    if half == 0 or block_n % 2 or N % block_n:
-        return False
-    return not (
-        (num_heads * rot) % half
-        or (num_kv_heads * rot) % half
-        or (half < rot and rot % half)
-    )
+    return True
 
 
 @functools.cache
@@ -640,13 +643,12 @@ def _jit_kernel():
     global _KERNEL
     if _KERNEL is not None:
         return _KERNEL
-    import importlib
     from dataclasses import dataclass
 
     from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 
     class QkvGemmRopeCacheWarmup(VllmJitKernel):
-        """Compiles every variant of _gemm_a16w16_rope_cache_kernel the served
+        """Compiles every variant of _fused_gemm_a16w16_rope_cache_kernel the served
         counts select: one launch per (tile config, EVEN_M), the kernel's
         constexprs (M and n_slots are do_not_specialize)."""
 
@@ -658,7 +660,6 @@ def _jit_kernel():
             m: int
 
         def get_warmup_keys(self, *, shape: tuple, ranges: tuple) -> list:
-            get_config = importlib.import_module(KERNEL_MODULE).get_config
             num_heads, num_kv_heads, head_size, hidden_size = shape
             n_out = (num_heads + 2 * num_kv_heads) * head_size
             first: dict = {}
@@ -666,7 +667,7 @@ def _jit_kernel():
                 if not range_eligible(start, end, shape):
                     continue
                 for m in range(start, end + 1):
-                    cfg = get_config(m, n_out, hidden_size)
+                    cfg = tile_config(m, n_out, hidden_size)
                     cls = (tuple(sorted(cfg.items())), m % cfg["BLOCK_SIZE_M"] == 0)
                     first.setdefault(cls, m)
             return [
